@@ -114,7 +114,8 @@ Item {
 
                     Text {
                         text: root.powerWatts === "—" ? root.loadPercentage
-                                                      : root.loadPercentage + " · " + root.powerWatts
+                            : root.loadPercentage === "—" ? root.powerWatts
+                            : root.loadPercentage + " · " + root.powerWatts
                         color: root.theme.textPrimary
                         font.family: root.theme.fontMono
                         font.pixelSize: 14

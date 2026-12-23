@@ -10,7 +10,8 @@ Item {
     property alias text: field.text
     property alias placeholder: field.placeholderText
     property alias inputHints: field.inputMethodHints
-    property alias validator: field.validator
+
+    signal accepted()
 
     implicitHeight: caption.implicitHeight + 6 + field.implicitHeight
 
@@ -27,6 +28,8 @@ Item {
 
     TextField {
         id: field
+        Accessible.name: root.label
+        onAccepted: root.accepted()
         anchors.top: caption.bottom
         anchors.topMargin: 6
         anchors.left: parent.left

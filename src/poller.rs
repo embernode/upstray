@@ -42,7 +42,7 @@ pub async fn run_polling_loop(
             });
         }
         let _ = state_tx.send(new.clone());
-        *old_state = Some(new);
+        *old_state = next_baseline(old_state.take(), new);
     };
 
     loop {
@@ -61,7 +61,6 @@ pub async fn run_polling_loop(
                             port = cfg.1;
                             ups_name_cfg = cfg.2.clone();
                             backoff = Duration::from_secs(5);
-                            old_state = None;
                         },
                     }
                     backoff = std::cmp::min(backoff * 2, Duration::from_secs(60));
@@ -104,7 +103,6 @@ pub async fn run_polling_loop(
                             port = cfg.1;
                             ups_name_cfg = cfg.2.clone();
                             backoff = Duration::from_secs(5);
-                            old_state = None;
                         },
                     }
                     backoff = std::cmp::min(backoff * 2, Duration::from_secs(60));
@@ -123,7 +121,9 @@ pub async fn run_polling_loop(
                 ups_name_cfg = cfg.2.clone();
                 conn_opt = None;
                 backoff = Duration::from_secs(5);
-                old_state = None;
+                // A different UPS may answer next, so its readings start fresh.
+                // A standing connection loss still needs its "Restored".
+                old_state = old_state.filter(|s| !s.connection_ok);
                 tracing::info!("Config changed, reconnecting to {}:{}", host, port);
                 continue;
             },
@@ -193,6 +193,17 @@ pub async fn run_polling_loop(
                 }
             }
         }
+    }
+}
+
+/// The state the next poll is compared with. Failures before the first
+/// successful poll are not recorded: nothing was lost yet, so the first success
+/// must not be announced as "Connection Restored".
+fn next_baseline(old: Option<UpsState>, new: UpsState) -> Option<UpsState> {
+    if old.is_none() && !new.connection_ok {
+        None
+    } else {
+        Some(new)
     }
 }
 
@@ -308,6 +319,79 @@ fn parse_status(status_str: &str) -> UpsStatus {
 mod tests {
     use super::*;
     use rups::Variable;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Notification server that reports each summary it is asked to show.
+    struct FakeNotifications(tokio::sync::mpsc::UnboundedSender<String>);
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl FakeNotifications {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            _app_name: String,
+            _replaces_id: u32,
+            _app_icon: String,
+            summary: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            _expire_timeout: i32,
+        ) -> u32 {
+            self.0.send(summary).expect("test is listening");
+            1
+        }
+
+        fn close_notification(&self, _id: u32) {}
+    }
+
+    #[test]
+    fn saving_settings_while_disconnected_keeps_the_restored_announcement() {
+        let name = "poller::tests::saving_settings_while_disconnected_keeps_the_restored_announcement";
+        crate::instance::tests::on_private_bus(name, async {
+            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+            let _notifications = zbus::connection::Builder::session()
+                .unwrap()
+                .serve_at("/org/freedesktop/Notifications", FakeNotifications(shown_tx))
+                .unwrap()
+                .name("org.freedesktop.Notifications")
+                .unwrap()
+                .build()
+                .await
+                .expect("notification server");
+
+            let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = server.local_addr().expect("addr").port();
+            let up = Arc::new(AtomicBool::new(true));
+            let (poll_tx, _poll_rx) = std::sync::mpsc::channel();
+            let server_up = up.clone();
+            std::thread::spawn(move || serve_nut(server, poll_tx, server_up));
+
+            let config = || ("127.0.0.1".to_string(), port, String::new());
+            let (state_tx, mut state) = watch::channel(UpsState::default());
+            let (config_tx, config_rx) = watch::channel(config());
+            tokio::spawn(run_polling_loop(state_tx, config_rx, Duration::from_millis(50)));
+
+            let limit = Duration::from_secs(5);
+            let connected = state.wait_for(|s| s.connection_ok);
+            tokio::time::timeout(limit, connected).await.expect("connects").unwrap();
+
+            up.store(false, Ordering::SeqCst);
+            let lost = tokio::time::timeout(limit, shown.recv()).await.expect("lost");
+            assert_eq!(lost.as_deref(), Some("UPS: Connection Lost"));
+
+            // Saved once while the server is still down, and again once it is up.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            config_tx.send(config()).expect("poller alive");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            up.store(true, Ordering::SeqCst);
+            config_tx.send(config()).expect("poller alive");
+
+            let restored = tokio::time::timeout(limit, shown.recv()).await.expect("restored");
+            assert_eq!(restored.as_deref(), Some("UPS: Connection Restored"));
+        });
+    }
 
     #[test]
     fn parse_ups_state_without_status_returns_none() {
@@ -316,6 +400,23 @@ mod tests {
             Variable::parse("ups.load", "20".to_string()),
         ];
         assert!(parse_ups_state("myups", "desc", vars).is_none());
+    }
+
+    #[test]
+    fn connecting_for_the_first_time_is_not_a_restored_connection() {
+        let up = UpsState {
+            connection_ok: true,
+            ..Default::default()
+        };
+        // Server not up yet at login, then it appears.
+        let before = next_baseline(None, UpsState::default());
+        assert!(notifier::transition_notifications(before.as_ref(), &up).is_empty());
+
+        // A connection that existed and dropped is still announced.
+        let lost = next_baseline(Some(up.clone()), UpsState::default());
+        let restored = notifier::transition_notifications(lost.as_ref(), &up);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].summary, "UPS: Connection Restored");
     }
 
     #[test]
@@ -447,13 +548,20 @@ mod tests {
     }
 
     /// Minimal upsd: answers every request with a healthy UPS named "ups" and
-    /// reports the time of each poll.
-    fn serve_nut(listener: std::net::TcpListener, polls: std::sync::mpsc::Sender<Instant>) {
+    /// reports the time of each poll. Drops its clients while `up` is false.
+    fn serve_nut(
+        listener: std::net::TcpListener,
+        polls: std::sync::mpsc::Sender<Instant>,
+        up: Arc<AtomicBool>,
+    ) {
         use std::io::{BufRead, BufReader, Write};
         for stream in listener.incoming() {
             let mut out = stream.expect("accept");
             let requests = BufReader::new(out.try_clone().expect("clone stream")).lines();
             for request in requests.map_while(Result::ok) {
+                if !up.load(Ordering::SeqCst) {
+                    break;
+                }
                 let reply = if request.starts_with("LIST UPS") {
                     if polls.send(Instant::now()).is_err() {
                         return;
@@ -481,7 +589,8 @@ mod tests {
         let server = bind();
         let server_port = port_of(&server);
         let (poll_tx, poll_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || serve_nut(server, poll_tx));
+        let up = Arc::new(AtomicBool::new(true));
+        std::thread::spawn(move || serve_nut(server, poll_tx, up));
 
         let period = Duration::from_millis(100);
         let (state_tx, _state_rx) = watch::channel(UpsState::default());

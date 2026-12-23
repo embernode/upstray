@@ -53,6 +53,29 @@ Item {
                 height: root.height
 
                 readonly property bool active: root.currentIndex === tab.index
+
+                function select() { root.currentIndex = tab.index }
+
+                activeFocusOnTab: true
+                Accessible.role: Accessible.PageTab
+                Accessible.name: tab.modelData.label
+                Accessible.selected: tab.active
+                Accessible.onPressAction: tab.select()
+                Keys.onSpacePressed: tab.select()
+                Keys.onReturnPressed: tab.select()
+                Keys.onEnterPressed: tab.select()
+
+                // Focus ring, so a keyboard user can see where they are.
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    radius: 7
+                    color: "transparent"
+                    border.width: 2
+                    border.color: root.theme.accent
+                    visible: tab.activeFocus
+                }
+
                 readonly property color tint: tab.active
                     ? root.theme.textPrimary
                     : root.theme.textMuted
@@ -96,7 +119,7 @@ Item {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.currentIndex = tab.index
+                    onClicked: tab.select()
                 }
             }
         }

@@ -12,6 +12,44 @@ Item {
 
     readonly property string saveIcon: "M5 3h11l3 3v15H5z M8 3v5h6V3 M8 21v-6h8v6"
 
+    // Why the last network save was refused; empty when it was accepted.
+    property string networkError: ""
+
+    function saveNetwork() {
+        if (!backend)
+            return
+        networkError = backend.save_network_settings(hostField.text, portField.text)
+        if (networkError.length > 0)
+            return
+        // The backend normalises; show what it stored.
+        hostField.text = backend.nut_host
+        portField.text = backend.nut_port
+    }
+
+    // Scrolls a control reached with Tab into view.
+    function reveal(item) {
+        var ancestor = item
+        while (ancestor && ancestor !== content)
+            ancestor = ancestor.parent
+        if (!ancestor)
+            return
+        var margin = 12
+        var top = item.mapToItem(content, 0, 0).y
+        var bottom = top + item.height
+        if (top < scroller.contentY)
+            scroller.contentY = Math.max(0, top - margin)
+        else if (bottom > scroller.contentY + scroller.height)
+            scroller.contentY = Math.min(scroller.contentHeight - scroller.height,
+                                         bottom + margin - scroller.height)
+    }
+
+    Connections {
+        target: root.Window.window
+        function onActiveFocusItemChanged() {
+            root.reveal(root.Window.activeFocusItem)
+        }
+    }
+
     Flickable {
         id: scroller
         anchors.fill: parent
@@ -89,6 +127,7 @@ Item {
                         ToggleSwitch {
                             Layout.alignment: Qt.AlignVCenter
                             theme: root.theme
+                            Accessible.name: qsTr("Auto-start with system")
                             checked: root.backend ? root.backend.autostart_enabled : false
                             onToggleRequested: {
                                 if (root.backend)
@@ -131,6 +170,7 @@ Item {
                         ToggleSwitch {
                             Layout.alignment: Qt.AlignVCenter
                             theme: root.theme
+                            Accessible.name: qsTr("Notifications")
                             checked: root.backend ? root.backend.notifications_enabled : true
                             onToggleRequested: {
                                 if (root.backend)
@@ -164,6 +204,7 @@ Item {
                     label: qsTr("Host")
                     placeholder: "localhost"
                     text: root.backend ? root.backend.nut_host : "localhost"
+                    onAccepted: root.saveNetwork()
                 }
 
                 ThemedField {
@@ -175,6 +216,7 @@ Item {
                     placeholder: "3493"
                     inputHints: Qt.ImhDigitsOnly
                     text: root.backend ? root.backend.nut_port : "3493"
+                    onAccepted: root.saveNetwork()
                 }
             }
 
@@ -185,14 +227,7 @@ Item {
                 theme: root.theme
                 text: qsTr("Save Network Settings")
                 iconPath: root.saveIcon
-                onClicked: {
-                    if (!root.backend)
-                        return
-                    root.backend.save_network_settings(hostField.text, portField.text)
-                    // The backend normalises and may reject; show what it stored.
-                    hostField.text = root.backend.nut_host
-                    portField.text = root.backend.nut_port
-                }
+                onClicked: root.saveNetwork()
             }
 
             Text {
@@ -200,8 +235,11 @@ Item {
                 Layout.leftMargin: 18
                 Layout.rightMargin: 18 + scroller.gutter
                 Layout.topMargin: 8
-                text: qsTr("The connection reconnects automatically after saving.")
-                color: root.theme.textMuted
+                text: root.networkError.length > 0
+                      ? root.networkError
+                      : qsTr("The connection reconnects automatically after saving.")
+                color: root.networkError.length > 0 ? root.theme.lowBattery
+                                                    : root.theme.textMuted
                 font.family: root.theme.fontSans
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -233,36 +271,44 @@ Item {
                 Layout.rightMargin: 18 + scroller.gutter
                 theme: root.theme
 
+                Accessible.name: qsTr("Device to monitor")
+
+                // The device this control shows, by name; empty means Auto. The
+                // index cannot hold it: replacing the model resets the index.
+                property string selected: root.backend ? root.backend.ups_name : ""
+
                 model: {
                     var list = [qsTr("Auto (first device)")]
                     if (root.backend && root.backend.available_ups.length > 0)
                         list = list.concat(root.backend.available_ups.split(","))
-                    // Keep the configured device visible even when the live list
-                    // is empty (disconnected / before first poll), so saving does
+                    // Keep the chosen device visible even when the live list is
+                    // empty (disconnected / before first poll), so saving does
                     // not silently fall back to Auto.
-                    if (root.backend && root.backend.ups_name.length > 0
-                            && list.indexOf(root.backend.ups_name) === -1)
-                        list.push(root.backend.ups_name)
+                    if (selected.length > 0 && list.indexOf(selected) === -1)
+                        list.push(selected)
                     return list
                 }
 
-                function syncFromBackend() {
-                    if (!root.backend || root.backend.ups_name.length === 0) {
-                        currentIndex = 0
-                        return
-                    }
-                    var idx = model.indexOf(root.backend.ups_name)
-                    currentIndex = idx === -1 ? 0 : idx
+                function showSelected() {
+                    currentIndex = selected.length === 0 ? 0 : model.indexOf(selected)
                 }
 
-                Component.onCompleted: syncFromBackend()
-                onModelChanged: if (!popup.visible) syncFromBackend()
+                Component.onCompleted: showSelected()
+                onModelChanged: {
+                    // An open list keeps its old highlight, which Enter would
+                    // then activate past the end of a shorter one.
+                    popup.close()
+                    showSelected()
+                }
+                onSelectedChanged: showSelected()
+                onActivated: function(index) {
+                    selected = index === 0 ? "" : textAt(index)
+                }
 
                 Connections {
                     target: root.backend
                     function onUps_nameChanged() {
-                        if (!upsCombo.popup.visible)
-                            upsCombo.syncFromBackend()
+                        upsCombo.selected = root.backend.ups_name
                     }
                 }
             }
@@ -278,8 +324,8 @@ Item {
                 onClicked: {
                     if (!root.backend)
                         return
-                    root.backend.save_ups_name(upsCombo.currentIndex === 0 ? "" : upsCombo.currentText)
-                    upsCombo.syncFromBackend()
+                    root.backend.save_ups_name(upsCombo.selected)
+                    upsCombo.selected = root.backend.ups_name
                 }
             }
         }

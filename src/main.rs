@@ -1,7 +1,10 @@
 pub mod backend;
 pub mod config;
+pub mod instance;
 pub mod notifier;
 pub mod poller;
+#[cfg(test)]
+mod qml_tests;
 pub mod ups_state;
 
 #[cxx::bridge]
@@ -15,6 +18,35 @@ mod ffi {
 fn main() {
     tracing_subscriber::fmt::init();
     tracing::info!("Starting UpsTray");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .enable_io()
+        .build()
+        .expect("Failed to create tokio runtime");
+    backend::RUNTIME
+        .set(rt.handle().clone())
+        .expect("Failed to set RUNTIME");
+
+    // Held until exit: dropping the connection releases the name.
+    // Bounded, so that an unresponsive bus cannot keep the app from starting.
+    let limit = std::time::Duration::from_secs(5);
+    let claim = rt.block_on(async { tokio::time::timeout(limit, instance::claim()).await });
+    let _instance = match claim {
+        Ok(Ok(instance::Claim::Primary(connection))) => Some(connection),
+        Ok(Ok(instance::Claim::AlreadyRunning)) => {
+            tracing::info!("UpsTray is already running; asked it to show its window");
+            return;
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("Cannot check for a running instance: {}", e);
+            None
+        }
+        Err(_) => {
+            tracing::warn!("Timed out checking for a running instance");
+            None
+        }
+    };
 
     let config = config::load_config();
     let host = config.server.host;
@@ -38,17 +70,9 @@ fn main() {
         .set(config_tx)
         .expect("Failed to set CONFIG_TX");
 
-    // Spawn background tokio runtime on a new thread since QApplication handles the main thread
+    // Poll on a separate thread since QApplication handles the main thread
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .expect("Failed to create tokio runtime");
-
-        rt.block_on(async {
-            poller::run_polling_loop(state_tx, config_rx, poll_interval).await;
-        });
+        rt.block_on(poller::run_polling_loop(state_tx, config_rx, poll_interval));
     });
 
     // Start the app using our C++ wrapper which initializes QApplication instead of QGuiApplication

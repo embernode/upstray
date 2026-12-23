@@ -74,6 +74,7 @@ Item {
         component WindowButton: Rectangle {
             id: btn
             property string pathData: ""
+            property string label: ""
             // Tests the variant: a white wash is invisible against a light
             // title bar, so the light theme needs a dark one instead.
             property color hoverBackground: !root.theme.dark ? Qt.rgba(0, 0, 0, 0.07)
@@ -84,6 +85,16 @@ Item {
             width: 26; height: 26
             radius: 7
             color: hover.hovered ? hoverBackground : "transparent"
+            border.width: activeFocus ? 2 : 0
+            border.color: root.theme.accent
+
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: label
+            Accessible.onPressAction: activated()
+            Keys.onSpacePressed: activated()
+            Keys.onReturnPressed: activated()
+            Keys.onEnterPressed: activated()
 
             Shape {
                 anchors.centerIn: parent
@@ -104,11 +115,13 @@ Item {
         }
 
         WindowButton {
+            label: qsTr("Minimise")
             pathData: "M2 9 L10 9"
             onActivated: root.minimiseRequested()
         }
 
         WindowButton {
+            label: qsTr("Close")
             pathData: "M3 3 L9 9 M9 3 L3 9"
             hoverBackground: root.theme.lowBattery
             hoverForeground: "#ffffff"

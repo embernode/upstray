@@ -24,8 +24,10 @@ See [TODO.md](TODO.md) for the roadmap.
 |------------|---------|
 | `qt6-base` | Qt application framework |
 | `qt6-declarative` | QML engine |
+| `qt6-svg` | Tray and window icons |
 | `qt6-wayland` | Wayland platform integration |
 | `nut` | NUT server (`upsd`) must be running and reachable |
+| `Manrope`, `JetBrains Mono` | Optional fonts; the UI falls back to system fonts without them |
 
 ## Installation
 

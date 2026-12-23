@@ -30,7 +30,8 @@ Item {
     readonly property string _firmwareText: firmware === "—" || firmware.length === 0
                                             ? firmware : "v" + firmware
     readonly property string _loadText: powerWatts === "—" ? loadPercentage
-                                                           : loadPercentage + " · " + powerWatts
+                                      : loadPercentage === "—" ? powerWatts
+                                      : loadPercentage + " · " + powerWatts
     readonly property string _chargeText: isNaN(parseInt(batteryCharge)) ? "—"
                                                                         : batteryCharge + "%"
 

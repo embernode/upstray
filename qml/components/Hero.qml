@@ -68,6 +68,8 @@ Item {
 
                         SequentialAnimation on opacity {
                             running: root.alert
+                                     && root.Window.visibility !== Window.Hidden
+                                     && root.Window.visibility !== Window.Minimized
                             loops: Animation.Infinite
                             alwaysRunToEnd: true
                             NumberAnimation { to: 0.35; duration: 700; easing.type: Easing.InOutQuad }

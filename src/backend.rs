@@ -4,6 +4,7 @@ use tokio::sync::watch;
 
 pub static STATE_RX: OnceLock<Mutex<watch::Receiver<UpsState>>> = OnceLock::new();
 pub static CONFIG_TX: OnceLock<watch::Sender<(String, u16, String)>> = OnceLock::new();
+pub static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 const UNAVAILABLE: &str = "—";
 
 #[cxx_qt::bridge]
@@ -56,8 +57,14 @@ mod ffi {
         #[qinvokable]
         fn refresh(self: Pin<&mut Backend>);
 
+        /// Emitted when a second launch asks this instance to show its window.
+        #[qsignal]
+        fn show_requested(self: Pin<&mut Backend>);
+
+        /// Returns the reason the settings were refused, or an empty string.
         #[qinvokable]
-        fn save_network_settings(self: Pin<&mut Backend>, host: QString, port: QString);
+        fn save_network_settings(self: Pin<&mut Backend>, host: QString, port: QString)
+            -> QString;
 
         #[qinvokable]
         fn save_ups_name(self: Pin<&mut Backend>, name: QString);
@@ -153,10 +160,18 @@ impl ffi::Backend {
 
     pub fn quit(self: std::pin::Pin<&mut Self>) {
         tracing::info!("Quit requested from QML");
+        // Nothing else would ever close these: their ids die with the process.
+        if let Some(runtime) = RUNTIME.get() {
+            runtime.block_on(crate::notifier::close_all());
+        }
         std::process::exit(0);
     }
 
     pub fn refresh(mut self: std::pin::Pin<&mut Self>) {
+        if crate::instance::take_show_request() {
+            self.as_mut().show_requested();
+        }
+
         let rx_mutex = match STATE_RX.get() {
             Some(m) => m,
             None => return,
@@ -312,7 +327,9 @@ impl ffi::Backend {
             &state.serial.unwrap_or_else(|| UNAVAILABLE.to_string()),
         ));
         self.as_mut().set_connection_type(cxx_qt_lib::QString::from(
-            &state.connection_type.unwrap_or_else(|| "Local".to_string()),
+            &state
+                .connection_type
+                .unwrap_or_else(|| UNAVAILABLE.to_string()),
         ));
         self.as_mut().set_frequency(cxx_qt_lib::QString::from(
             &state
@@ -340,29 +357,18 @@ impl ffi::Backend {
         mut self: std::pin::Pin<&mut Self>,
         host: cxx_qt_lib::QString,
         port: cxx_qt_lib::QString,
-    ) {
-        let host_str = host.to_string();
-        let port_str = port.to_string();
+    ) -> cxx_qt_lib::QString {
+        let (host_str, port_num) =
+            match crate::config::parse_endpoint(&host.to_string(), &port.to_string()) {
+                Ok(endpoint) => endpoint,
+                Err(reason) => return cxx_qt_lib::QString::from(reason),
+            };
 
-        if host_str.trim().is_empty() {
-            tracing::warn!("Ignoring empty host");
-            return;
+        if let Err(e) = crate::config::save_config(&host_str, port_num) {
+            tracing::error!("Failed to save network settings: {}", e);
+            return cxx_qt_lib::QString::from(&format!("Could not save settings: {e}"));
         }
-        let port_num: u16 = match port_str.parse() {
-            Ok(p) if p > 0 => p,
-            _ => {
-                tracing::warn!("Invalid port '{}', ignoring", port_str);
-                return;
-            }
-        };
-
-        match crate::config::save_config(&host_str, port_num) {
-            Ok(_) => tracing::info!("Network settings saved: {}:{}", host_str, port_num),
-            Err(e) => {
-                tracing::error!("Failed to save network settings: {}", e);
-                return;
-            }
-        }
+        tracing::info!("Network settings saved: {}:{}", host_str, port_num);
 
         // Notify the poller to reconnect with new settings, preserving the
         // configured UPS name (save_config left it untouched on disk).
@@ -375,6 +381,7 @@ impl ffi::Backend {
             .set_nut_host(cxx_qt_lib::QString::from(&host_str));
         self.as_mut()
             .set_nut_port(cxx_qt_lib::QString::from(&port_num.to_string()));
+        cxx_qt_lib::QString::default()
     }
 
     pub fn save_ups_name(mut self: std::pin::Pin<&mut Self>, name: cxx_qt_lib::QString) {
@@ -399,17 +406,21 @@ impl ffi::Backend {
     }
 
     pub fn set_autostart(mut self: std::pin::Pin<&mut Self>, enabled: bool) {
-        match crate::config::set_autostart(enabled) {
-            Ok(_) => tracing::info!("Autostart set to: {}", enabled),
-            Err(e) => tracing::error!("Failed to set autostart: {}", e),
+        if let Err(e) = crate::config::set_autostart(enabled) {
+            tracing::error!("Failed to set autostart: {}", e);
+            return;
         }
+        tracing::info!("Autostart set to: {}", enabled);
         self.as_mut().set_autostart_enabled(enabled);
     }
 
     pub fn set_notifications(mut self: std::pin::Pin<&mut Self>, enabled: bool) {
         use std::sync::atomic::Ordering;
+        if let Err(e) = crate::config::set_notifications_config(enabled) {
+            tracing::error!("Failed to save notification setting: {}", e);
+            return;
+        }
         crate::notifier::NOTIFICATIONS_ENABLED.store(enabled, Ordering::Relaxed);
-        let _ = crate::config::set_notifications_config(enabled);
         self.as_mut().set_notifications_enabled(enabled);
         tracing::info!("Notifications set to: {}", enabled);
     }

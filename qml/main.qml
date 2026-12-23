@@ -12,6 +12,9 @@ ApplicationWindow {
     id: mainWindow
     width: 460
     height: 550
+    // Below this the Monitor tab, which does not scroll, is cut off.
+    minimumWidth: 420
+    minimumHeight: 545
     visible: false
     title: qsTr("UpsTray")
 
@@ -34,6 +37,7 @@ ApplicationWindow {
 
     Backend {
         id: backend
+        onShow_requested: mainWindow.present()
     }
 
     Theme {
@@ -63,6 +67,12 @@ ApplicationWindow {
         var h = Math.floor(minutes / 60)
         var m = minutes % 60
         return h + "h " + (m < 10 ? "0" : "") + m + "m"
+    }
+
+    function present() {
+        show()
+        raise()
+        requestActivate()
     }
 
     Component.onCompleted: {
@@ -105,9 +115,7 @@ ApplicationWindow {
                 if (mainWindow.visible && mainWindow.visibility !== Window.Minimized) {
                     mainWindow.hide()
                 } else {
-                    mainWindow.show()
-                    mainWindow.raise()
-                    mainWindow.requestActivate()
+                    mainWindow.present()
                 }
             }
         }
@@ -116,17 +124,13 @@ ApplicationWindow {
             Platform.MenuItem {
                 text: qsTr("Show Details")
                 onTriggered: {
-                    mainWindow.show()
-                    mainWindow.raise()
-                    mainWindow.requestActivate()
+                    mainWindow.present()
                 }
             }
             Platform.MenuItem {
                 text: qsTr("Settings...")
                 onTriggered: {
-                    mainWindow.show()
-                    mainWindow.raise()
-                    mainWindow.requestActivate()
+                    mainWindow.present()
                     customTabBarContainer.currentIndex = 2
                 }
             }

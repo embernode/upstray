@@ -145,6 +145,21 @@ pub async fn close_notifications(kinds: Vec<NotificationKind>) {
     }
 }
 
+/// Closes every standing alarm before the process exits. Bounded, so that an
+/// unresponsive notification server cannot block quitting.
+pub async fn close_all() {
+    let kinds = vec![
+        NotificationKind::ConnectionLost,
+        NotificationKind::OnBattery,
+        NotificationKind::LowBattery,
+        NotificationKind::ForcedShutdown,
+    ];
+    let limit = std::time::Duration::from_secs(1);
+    if tokio::time::timeout(limit, close_notifications(kinds)).await.is_err() {
+        tracing::warn!("Timed out closing notifications");
+    }
+}
+
 pub async fn send_notifications(notifications: Vec<Notification>) {
     for n in notifications {
         if let Err(e) =

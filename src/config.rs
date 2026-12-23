@@ -154,6 +154,18 @@ fn save_full_config(config: &AppConfig) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Validates a server address typed by the user. The error is shown to them.
+pub fn parse_endpoint(host: &str, port: &str) -> Result<(String, u16), &'static str> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("Host cannot be empty.");
+    }
+    match port.trim().parse() {
+        Ok(port) if port > 0 => Ok((host.to_string(), port)),
+        _ => Err("Port must be a number from 1 to 65535."),
+    }
+}
+
 pub fn save_config(host: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = load_config();
     config.server.host = host.to_string();
@@ -199,6 +211,18 @@ pub fn set_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_is_trimmed_and_validated() {
+        assert_eq!(
+            parse_endpoint(" nas.local ", " 3493 "),
+            Ok(("nas.local".to_string(), 3493))
+        );
+        assert!(parse_endpoint("  ", "3493").is_err());
+        for port in ["", "abc", "0", "-1", "65536"] {
+            assert!(parse_endpoint("nas.local", port).is_err(), "{port:?}");
+        }
+    }
 
     #[test]
     fn zero_poll_interval_is_raised_to_one_second() {

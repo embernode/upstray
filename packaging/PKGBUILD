@@ -6,7 +6,8 @@ arch=('x86_64')
 url="https://github.com/embernode/upstray"
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland')
-optdepends=('nut: run a local NUT server/driver stack')
+optdepends=('nut: run a local NUT server/driver stack'
+            'ttf-jetbrains-mono: intended font for figures')
 conflicts=('upstray-git')
 makedepends=('rust' 'cargo' 'cmake')
 source=()
