@@ -33,6 +33,9 @@ pub struct UpsState {
     // Meta
     pub last_updated: Instant,
     pub connection_ok: bool,
+    // An outage was seen and mains has not been confirmed since. Carried from
+    // poll to poll, because the status can go unclear or missing in between.
+    pub outage_open: bool,
 
     // Names of every UPS the last successful list_ups reported (empty when unknown).
     pub available_ups: Vec<String>,
@@ -130,9 +133,12 @@ impl UpsState {
     }
 
     /// True only when the UPS says so. Not the inverse of `on_battery`: a
-    /// status such as "OFF" or "WAIT" claims neither.
+    /// status such as "OFF" or "WAIT" claims neither, and "NOCOMM" is stale.
     pub fn on_mains(&self) -> bool {
-        self.connection_ok && self.has(StatusFlag::Online) && !self.has(StatusFlag::OnBattery)
+        self.connection_ok
+            && self.has(StatusFlag::Online)
+            && !self.has(StatusFlag::OnBattery)
+            && !self.has(StatusFlag::NoCommunication)
     }
 
     /// Checked most urgent first, since several flags are usually set at once.
@@ -209,6 +215,7 @@ impl PartialEq for UpsState {
             && self.frequency == other.frequency
             && self.efficiency == other.efficiency
             && self.connection_ok == other.connection_ok
+            && self.outage_open == other.outage_open
             && self.available_ups == other.available_ups
     }
 }
@@ -237,6 +244,7 @@ impl Default for UpsState {
             efficiency: None,
             last_updated: Instant::now(),
             connection_ok: false,
+            outage_open: false,
             available_ups: Vec::new(),
         }
     }

@@ -222,8 +222,8 @@ pub fn transition_notifications(prev: Option<&UpsState>, new: &UpsState) -> Vec<
 
     let newly_on_battery = newly(StatusFlag::OnBattery);
     let newly_low_battery = newly(StatusFlag::LowBattery);
-    let newly_power_restored = prev_flags.contains(&StatusFlag::OnBattery)
-        && new.on_mains();
+    let newly_power_restored =
+        prev.is_some_and(|p| p.outage_open || p.on_battery()) && new.on_mains();
     let newly_replace_battery = newly(StatusFlag::ReplaceBattery);
     let newly_fsd = newly(StatusFlag::ForcedShutdown);
 
@@ -306,8 +306,8 @@ pub fn transition_notifications(prev: Option<&UpsState>, new: &UpsState) -> Vec<
 /// Deliberately decided from `new` alone rather than from a prev/new edge. An
 /// edge is only observed if we are watching at the instant it happens, and we
 /// are not: the connection can drop across the end of an outage, and the poller
-/// resets its previous state to `None` whenever the config changes. Both left
-/// alarms standing forever. Judging the current state instead is idempotent —
+/// drops its previous state when a different UPS is configured. Either would
+/// leave alarms standing forever. Judging the current state instead is idempotent —
 /// closing something that is not on screen is a no-op — so a missed edge simply
 /// gets cleaned up on the next poll.
 pub fn transition_dismissals(prev: Option<&UpsState>, new: &UpsState) -> Vec<NotificationKind> {

@@ -57,6 +57,8 @@ pub async fn run_polling_loop(
                         _ = tokio::time::sleep(backoff) => {},
                         Ok(()) = config_rx.changed() => {
                             let cfg = config_rx.borrow_and_update();
+                            let same_ups = *cfg == (host, port, ups_name_cfg);
+                            old_state = after_config_change(old_state.take(), same_ups);
                             host = cfg.0.clone();
                             port = cfg.1;
                             ups_name_cfg = cfg.2.clone();
@@ -99,6 +101,8 @@ pub async fn run_polling_loop(
                         _ = tokio::time::sleep(backoff) => {},
                         Ok(()) = config_rx.changed() => {
                             let cfg = config_rx.borrow_and_update();
+                            let same_ups = *cfg == (host, port, ups_name_cfg);
+                            old_state = after_config_change(old_state.take(), same_ups);
                             host = cfg.0.clone();
                             port = cfg.1;
                             ups_name_cfg = cfg.2.clone();
@@ -116,14 +120,13 @@ pub async fn run_polling_loop(
             _ = poll_interval_timer.tick() => {},
             Ok(()) = config_rx.changed() => {
                 let cfg = config_rx.borrow_and_update();
+                let same_ups = *cfg == (host, port, ups_name_cfg);
+                old_state = after_config_change(old_state.take(), same_ups);
                 host = cfg.0.clone();
                 port = cfg.1;
                 ups_name_cfg = cfg.2.clone();
                 conn_opt = None;
                 backoff = Duration::from_secs(5);
-                // A different UPS may answer next, so its readings start fresh.
-                // A standing connection loss still needs its "Restored".
-                old_state = old_state.filter(|s| !s.connection_ok);
                 tracing::info!("Config changed, reconnecting to {}:{}", host, port);
                 continue;
             },
@@ -199,12 +202,27 @@ pub async fn run_polling_loop(
 /// The state the next poll is compared with. Failures before the first
 /// successful poll are not recorded: nothing was lost yet, so the first success
 /// must not be announced as "Connection Restored".
-fn next_baseline(old: Option<UpsState>, new: UpsState) -> Option<UpsState> {
+fn next_baseline(old: Option<UpsState>, mut new: UpsState) -> Option<UpsState> {
+    let was_open = old.as_ref().is_some_and(|o| o.outage_open);
+    new.outage_open = new.on_battery() || (was_open && !new.on_mains());
     if old.is_none() && !new.connection_ok {
         None
     } else {
         Some(new)
     }
+}
+
+/// The baseline after the settings are saved. A different UPS is not compared
+/// with the old one's readings, and an outage on the old one is not its own. A
+/// lost connection is kept, so that reaching the new one is announced.
+fn after_config_change(old: Option<UpsState>, same_ups: bool) -> Option<UpsState> {
+    if same_ups {
+        return old;
+    }
+    old.filter(|s| !s.connection_ok).map(|s| UpsState {
+        outage_open: false,
+        ..s
+    })
 }
 
 /// Pick which UPS to monitor from a NUT `list_ups` result.
@@ -319,8 +337,7 @@ fn parse_status(status_str: &str) -> UpsStatus {
 mod tests {
     use super::*;
     use rups::Variable;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// Notification server that reports each summary it is asked to show.
     struct FakeNotifications(tokio::sync::mpsc::UnboundedSender<String>);
@@ -346,12 +363,39 @@ mod tests {
         fn close_notification(&self, _id: u32) {}
     }
 
-    #[test]
-    fn saving_settings_while_disconnected_keeps_the_restored_announcement() {
-        let name = "poller::tests::saving_settings_while_disconnected_keeps_the_restored_announcement";
-        crate::instance::tests::on_private_bus(name, async {
-            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
-            let _notifications = zbus::connection::Builder::session()
+    /// A port that refuses connections for as long as the socket is held: it is
+    /// bound, so nothing else can take it, but not listening.
+    fn refusing_port() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.bind("127.0.0.1:0".parse().unwrap()).expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        (socket, port)
+    }
+
+    type Status = Arc<Mutex<Option<&'static str>>>;
+
+    /// Starts a fake upsd. Its status can be changed; `None` drops clients.
+    fn start_nut(status: Option<&'static str>) -> (u16, Status) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = server.local_addr().expect("addr").port();
+        let status = Arc::new(Mutex::new(status));
+        let shared = status.clone();
+        std::thread::spawn(move || serve_nut(server, std::sync::mpsc::channel().0, shared));
+        (port, status)
+    }
+
+    /// The real polling loop, with its notifications captured. Private bus only.
+    struct Session {
+        config: watch::Sender<(String, u16, String)>,
+        state: watch::Receiver<UpsState>,
+        shown: tokio::sync::mpsc::UnboundedReceiver<String>,
+        _notifications: zbus::Connection,
+    }
+
+    impl Session {
+        async fn start(port: u16) -> Self {
+            let (shown_tx, shown) = tokio::sync::mpsc::unbounded_channel();
+            let notifications = zbus::connection::Builder::session()
                 .unwrap()
                 .serve_at("/org/freedesktop/Notifications", FakeNotifications(shown_tx))
                 .unwrap()
@@ -360,36 +404,127 @@ mod tests {
                 .build()
                 .await
                 .expect("notification server");
-
-            let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = server.local_addr().expect("addr").port();
-            let up = Arc::new(AtomicBool::new(true));
-            let (poll_tx, _poll_rx) = std::sync::mpsc::channel();
-            let server_up = up.clone();
-            std::thread::spawn(move || serve_nut(server, poll_tx, server_up));
-
-            let config = || ("127.0.0.1".to_string(), port, String::new());
-            let (state_tx, mut state) = watch::channel(UpsState::default());
-            let (config_tx, config_rx) = watch::channel(config());
+            let (state_tx, state) = watch::channel(UpsState::default());
+            let (config, config_rx) = watch::channel(("127.0.0.1".into(), port, String::new()));
             tokio::spawn(run_polling_loop(state_tx, config_rx, Duration::from_millis(50)));
+            Self {
+                config,
+                state,
+                shown,
+                _notifications: notifications,
+            }
+        }
 
-            let limit = Duration::from_secs(5);
-            let connected = state.wait_for(|s| s.connection_ok);
-            tokio::time::timeout(limit, connected).await.expect("connects").unwrap();
+        fn save(&self, port: u16) {
+            let config = ("127.0.0.1".into(), port, String::new());
+            self.config.send(config).expect("poller alive");
+        }
 
-            up.store(false, Ordering::SeqCst);
-            let lost = tokio::time::timeout(limit, shown.recv()).await.expect("lost");
-            assert_eq!(lost.as_deref(), Some("UPS: Connection Lost"));
+        async fn polled(&mut self, matches: impl Fn(&UpsState) -> bool) {
+            let wait = self.state.wait_for(|s| matches(s));
+            let reached = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            reached.expect("state reached").expect("poller alive");
+        }
+
+        /// Everything announced until nothing new arrives for a few polls.
+        async fn announced(&mut self) -> Vec<String> {
+            let mut all = Vec::new();
+            let quiet = Duration::from_millis(400);
+            while let Ok(Some(summary)) = tokio::time::timeout(quiet, self.shown.recv()).await {
+                all.push(summary);
+            }
+            all
+        }
+    }
+
+    #[test]
+    fn saving_settings_while_disconnected_keeps_the_restored_announcement() {
+        let name = "poller::tests::saving_settings_while_disconnected_keeps_the_restored_announcement";
+        crate::instance::tests::on_private_bus(name, async {
+            let (port, status) = start_nut(Some("OL"));
+            let mut session = Session::start(port).await;
+            session.polled(|s| s.connection_ok).await;
+            *status.lock().unwrap() = None;
+            assert_eq!(session.announced().await, ["UPS: Connection Lost"]);
 
             // Saved once while the server is still down, and again once it is up.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            config_tx.send(config()).expect("poller alive");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            up.store(true, Ordering::SeqCst);
-            config_tx.send(config()).expect("poller alive");
+            session.save(port);
+            assert!(session.announced().await.is_empty());
+            *status.lock().unwrap() = Some("OL");
+            session.save(port);
+            assert_eq!(session.announced().await, ["UPS: Connection Restored"]);
+        });
+    }
 
-            let restored = tokio::time::timeout(limit, shown.recv()).await.expect("restored");
-            assert_eq!(restored.as_deref(), Some("UPS: Connection Restored"));
+    #[test]
+    fn an_outage_is_not_carried_over_to_another_ups() {
+        let name = "poller::tests::an_outage_is_not_carried_over_to_another_ups";
+        crate::instance::tests::on_private_bus(name, async {
+            let (port, status) = start_nut(Some("OB"));
+            let (other_port, _other) = start_nut(Some("OL"));
+            let mut session = Session::start(port).await;
+            assert_eq!(session.announced().await, ["UPS: On Battery"]);
+            *status.lock().unwrap() = None;
+            assert_eq!(session.announced().await, ["UPS: Connection Lost"]);
+
+            session.save(other_port);
+            assert_eq!(session.announced().await, ["UPS: Connection Restored"]);
+        });
+    }
+
+    #[test]
+    fn switching_ups_during_an_outage_is_not_power_restored() {
+        let name = "poller::tests::switching_ups_during_an_outage_is_not_power_restored";
+        crate::instance::tests::on_private_bus(name, async {
+            let (port, _status) = start_nut(Some("OB"));
+            let (other_port, _other) = start_nut(Some("OL"));
+            let mut session = Session::start(port).await;
+            assert_eq!(session.announced().await, ["UPS: On Battery"]);
+
+            session.save(other_port);
+            session.polled(|s| s.on_mains()).await;
+            assert!(session.announced().await.is_empty());
+        });
+    }
+
+    #[test]
+    fn reaching_a_server_after_wrong_settings_is_announced() {
+        let name = "poller::tests::reaching_a_server_after_wrong_settings_is_announced";
+        crate::instance::tests::on_private_bus(name, async {
+            let (port, status) = start_nut(Some("OL"));
+            let (other_port, _other) = start_nut(Some("OL"));
+            let (_reserved, refusing_port) = refusing_port();
+
+            let mut session = Session::start(port).await;
+            session.polled(|s| s.connection_ok).await;
+            *status.lock().unwrap() = None;
+            assert_eq!(session.announced().await, ["UPS: Connection Lost"]);
+
+            session.save(refusing_port);
+            assert!(session.announced().await.is_empty());
+            // A NUL byte is refused before any DNS lookup.
+            let invalid = ("\0".to_string(), port, String::new());
+            session.config.send(invalid).expect("poller alive");
+            assert!(session.announced().await.is_empty());
+            session.save(other_port);
+            assert_eq!(session.announced().await, ["UPS: Connection Restored"]);
+        });
+    }
+
+    #[test]
+    fn saving_unchanged_settings_keeps_the_outage() {
+        let name = "poller::tests::saving_unchanged_settings_keeps_the_outage";
+        crate::instance::tests::on_private_bus(name, async {
+            let (port, status) = start_nut(Some("OB"));
+            let mut session = Session::start(port).await;
+            assert_eq!(session.announced().await, ["UPS: On Battery"]);
+            *status.lock().unwrap() = Some("WAIT");
+            session.polled(|s| s.status.flags.is_empty()).await;
+
+            session.save(port);
+            assert!(session.announced().await.is_empty());
+            *status.lock().unwrap() = Some("OL");
+            assert_eq!(session.announced().await, ["UPS: Power Restored"]);
         });
     }
 
@@ -417,6 +552,57 @@ mod tests {
         let restored = notifier::transition_notifications(lost.as_ref(), &up);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].summary, "UPS: Connection Restored");
+    }
+
+    /// Summaries raised by each step, feeding states through as the loop does.
+    fn announce(steps: &[Option<&str>]) -> Vec<Vec<&'static str>> {
+        let mut old = None;
+        let mut raised = Vec::new();
+        for step in steps {
+            let new = match step {
+                Some(status) => UpsState {
+                    connection_ok: true,
+                    status: parse_status(status),
+                    ..Default::default()
+                },
+                None => UpsState::default(),
+            };
+            let shown = notifier::transition_notifications(old.as_ref(), &new);
+            raised.push(shown.iter().map(|n| n.summary).collect());
+            old = next_baseline(old, new);
+        }
+        raised
+    }
+
+    #[test]
+    fn power_restored_is_announced_after_an_unclear_status() {
+        for between in ["WAIT", "OFF", "OL NOCOMM"] {
+            assert_eq!(
+                announce(&[Some("OB"), Some(between), Some(between), Some("OL"), Some("OL")]),
+                vec![
+                    vec!["UPS: On Battery"],
+                    vec![],
+                    vec![],
+                    vec!["UPS: Power Restored"],
+                    vec![],
+                ],
+                "{between}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_restored_is_announced_after_a_dropout() {
+        assert_eq!(
+            announce(&[Some("OB"), None, None, Some("OL"), Some("OL")]),
+            vec![
+                vec!["UPS: On Battery"],
+                vec!["UPS: Connection Lost"],
+                vec![],
+                vec!["UPS: Connection Restored", "UPS: Power Restored"],
+                vec![],
+            ]
+        );
     }
 
     #[test]
@@ -547,30 +733,28 @@ mod tests {
         assert!(select_ups(&ups_list(), "missing").is_none());
     }
 
-    /// Minimal upsd: answers every request with a healthy UPS named "ups" and
-    /// reports the time of each poll. Drops its clients while `up` is false.
+    /// Minimal upsd with one UPS, "ups". Reports the time of each poll while
+    /// anyone listens, and drops its clients while `status` is `None`.
     fn serve_nut(
         listener: std::net::TcpListener,
         polls: std::sync::mpsc::Sender<Instant>,
-        up: Arc<AtomicBool>,
+        status: Status,
     ) {
         use std::io::{BufRead, BufReader, Write};
         for stream in listener.incoming() {
             let mut out = stream.expect("accept");
             let requests = BufReader::new(out.try_clone().expect("clone stream")).lines();
             for request in requests.map_while(Result::ok) {
-                if !up.load(Ordering::SeqCst) {
+                let Some(status) = *status.lock().unwrap() else {
                     break;
-                }
+                };
                 let reply = if request.starts_with("LIST UPS") {
-                    if polls.send(Instant::now()).is_err() {
-                        return;
-                    }
-                    "BEGIN LIST UPS\nUPS ups \"d\"\nEND LIST UPS\n"
+                    let _ = polls.send(Instant::now());
+                    "BEGIN LIST UPS\nUPS ups \"d\"\nEND LIST UPS\n".to_string()
                 } else if request.starts_with("LIST VAR") {
-                    "BEGIN LIST VAR ups\nVAR ups ups.status \"OL\"\nEND LIST VAR ups\n"
+                    format!("BEGIN LIST VAR ups\nVAR ups ups.status \"{status}\"\nEND LIST VAR ups\n")
                 } else {
-                    "1.3\n"
+                    "1.3\n".to_string()
                 };
                 if out.write_all(reply.as_bytes()).is_err() {
                     break;
@@ -581,16 +765,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn polls_missed_while_disconnected_are_not_replayed() {
-        let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port_of = |l: &std::net::TcpListener| l.local_addr().expect("addr").port();
         let host = || "127.0.0.1".to_string();
 
-        let closed_port = port_of(&bind());
-        let server = bind();
-        let server_port = port_of(&server);
+        let (_reserved, closed_port) = refusing_port();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let server_port = server.local_addr().expect("addr").port();
         let (poll_tx, poll_rx) = std::sync::mpsc::channel();
-        let up = Arc::new(AtomicBool::new(true));
-        std::thread::spawn(move || serve_nut(server, poll_tx, up));
+        let status = Arc::new(Mutex::new(Some("OL")));
+        std::thread::spawn(move || serve_nut(server, poll_tx, status));
 
         let period = Duration::from_millis(100);
         let (state_tx, _state_rx) = watch::channel(UpsState::default());
@@ -611,6 +793,7 @@ mod tests {
         poller.abort();
 
         let span = times[3] - times[0];
-        assert!(span >= period * 2, "4 polls arrived within {span:?}");
+        // Replayed polls arrive within a millisecond of each other.
+        assert!(span >= period, "4 polls arrived within {span:?}");
     }
 }

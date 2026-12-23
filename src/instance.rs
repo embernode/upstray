@@ -56,21 +56,30 @@ pub async fn claim() -> zbus::Result<Claim> {
 pub mod tests {
     use super::*;
 
-    /// Runs `body` in a child copy of the named test that has a session bus of
-    /// its own, so tests never reach the user's desktop.
+    /// Runs `body` in a child copy of the named test that has a session bus and
+    /// runtime directory of its own, so tests reach neither the user's desktop
+    /// nor each other's files.
     pub fn on_private_bus(test: &str, body: impl std::future::Future<Output = ()>) {
         const CHILD: &str = "UPSTRAY_TEST_PRIVATE_BUS";
         if std::env::var_os(CHILD).is_some() {
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             return rt.block_on(body);
         }
+        let runtime_dir = std::env::temp_dir().join(format!(
+            "upstray-{}-{}",
+            std::process::id(),
+            test.replace("::", "-")
+        ));
+        std::fs::create_dir(&runtime_dir).expect("runtime directory");
         let output = std::process::Command::new("dbus-run-session")
             .arg("--")
             .arg(std::env::current_exe().expect("test binary"))
             .args(["--exact", test])
             .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
             .output()
             .expect("dbus-run-session");
+        std::fs::remove_dir_all(&runtime_dir).expect("remove runtime directory");
         assert!(
             output.status.success(),
             "{}{}",
