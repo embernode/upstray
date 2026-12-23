@@ -2,6 +2,7 @@ pub mod backend;
 pub mod config;
 pub mod instance;
 pub mod notifier;
+pub mod placement;
 pub mod poller;
 #[cfg(test)]
 mod qml_tests;
@@ -47,6 +48,8 @@ fn main() {
             None
         }
     };
+
+    rt.spawn(placement::install());
 
     let config = config::load_config();
     let host = config.server.host;

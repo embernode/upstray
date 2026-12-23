@@ -10,6 +10,7 @@ A modern, minimal-footprint KDE Plasma system tray monitor for [Network UPS Tool
 - **Desktop Notifications** — Native KDE/D-Bus alerts for power outage, low battery, and reconnection events; outage-class notifications (on battery, low battery, shutdown, connection lost) are sent critical/persistent, restore notifications are normal urgency
 - **Persistent Settings** — Notification toggle, NUT server address, and UPS device saved to `~/.config/upstray/config.toml`; autostart is tracked via a `~/.config/autostart/upstray.desktop` file that the app writes or removes when you toggle it
 - **Async & Non-blocking** — Tokio-powered background poller with persistent TCP connection and exponential backoff reconnection
+- **Opens in the corner** — On KDE Plasma the window opens at the bottom right, clear of the panel, using a small KWin script that is loaded only while UpsTray runs; other desktops place it themselves
 - **Wayland Native** — Uses `QSystemTrayIcon` via Qt's StatusNotifierItem protocol; works on KDE Plasma 6 Wayland sessions
 
 See [TODO.md](TODO.md) for the roadmap.

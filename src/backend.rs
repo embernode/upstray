@@ -160,9 +160,10 @@ impl ffi::Backend {
 
     pub fn quit(self: std::pin::Pin<&mut Self>) {
         tracing::info!("Quit requested from QML");
-        // Nothing else would ever close these: their ids die with the process.
         if let Some(runtime) = RUNTIME.get() {
+            // Nothing else would ever close these: their ids die with the process.
             runtime.block_on(crate::notifier::close_all());
+            runtime.block_on(crate::placement::remove());
         }
         std::process::exit(0);
     }
