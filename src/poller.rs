@@ -1,6 +1,6 @@
 use std::time::Instant;
 use tokio::sync::watch;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, MissedTickBehavior};
 
 use rups::tokio::Connection;
 use rups::ConfigBuilder;
@@ -18,6 +18,9 @@ pub async fn run_polling_loop(
     let (mut host, mut port, mut ups_name_cfg) = config_rx.borrow_and_update().clone();
 
     let mut poll_interval_timer = interval(poll_interval);
+    // The timer is not awaited while disconnected. The default would replay
+    // every tick missed during an outage back to back on reconnect.
+    poll_interval_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut old_state: Option<UpsState> = None;
     let mut conn_opt: Option<Connection> = None;
     let mut backoff = Duration::from_secs(5);
@@ -294,6 +297,7 @@ fn parse_status(status_str: &str) -> UpsStatus {
             "NOCOMM" => flags.push(StatusFlag::NoCommunication),
             "OVER" => flags.push(StatusFlag::Overloaded),
             "BYPASS" => flags.push(StatusFlag::Bypass),
+            "OFF" => flags.push(StatusFlag::Off),
             _ => tracing::warn!("Unknown UPS status flag: {}", part),
         }
     }
@@ -312,6 +316,11 @@ mod tests {
             Variable::parse("ups.load", "20".to_string()),
         ];
         assert!(parse_ups_state("myups", "desc", vars).is_none());
+    }
+
+    #[test]
+    fn parse_status_reads_off() {
+        assert_eq!(parse_status("OFF").flags, vec![StatusFlag::Off]);
     }
 
     #[test]
@@ -435,5 +444,64 @@ mod tests {
     #[test]
     fn select_ups_named_not_found_returns_none() {
         assert!(select_ups(&ups_list(), "missing").is_none());
+    }
+
+    /// Minimal upsd: answers every request with a healthy UPS named "ups" and
+    /// reports the time of each poll.
+    fn serve_nut(listener: std::net::TcpListener, polls: std::sync::mpsc::Sender<Instant>) {
+        use std::io::{BufRead, BufReader, Write};
+        for stream in listener.incoming() {
+            let mut out = stream.expect("accept");
+            let requests = BufReader::new(out.try_clone().expect("clone stream")).lines();
+            for request in requests.map_while(Result::ok) {
+                let reply = if request.starts_with("LIST UPS") {
+                    if polls.send(Instant::now()).is_err() {
+                        return;
+                    }
+                    "BEGIN LIST UPS\nUPS ups \"d\"\nEND LIST UPS\n"
+                } else if request.starts_with("LIST VAR") {
+                    "BEGIN LIST VAR ups\nVAR ups ups.status \"OL\"\nEND LIST VAR ups\n"
+                } else {
+                    "1.3\n"
+                };
+                if out.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn polls_missed_while_disconnected_are_not_replayed() {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port_of = |l: &std::net::TcpListener| l.local_addr().expect("addr").port();
+        let host = || "127.0.0.1".to_string();
+
+        let closed_port = port_of(&bind());
+        let server = bind();
+        let server_port = port_of(&server);
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || serve_nut(server, poll_tx));
+
+        let period = Duration::from_millis(100);
+        let (state_tx, _state_rx) = watch::channel(UpsState::default());
+        let (config_tx, config_rx) = watch::channel((host(), closed_port, String::new()));
+        let poller = tokio::spawn(run_polling_loop(state_tx, config_rx, period));
+
+        // Ten periods pass with no server, then the config points at a live one.
+        tokio::time::sleep(period * 10).await;
+        config_tx.send((host(), server_port, String::new())).expect("poller alive");
+
+        let times: Vec<Instant> = tokio::task::spawn_blocking(move || {
+            (0..4)
+                .map(|_| poll_rx.recv_timeout(Duration::from_secs(5)).expect("poll"))
+                .collect()
+        })
+        .await
+        .expect("collect polls");
+        poller.abort();
+
+        let span = times[3] - times[0];
+        assert!(span >= period * 2, "4 polls arrived within {span:?}");
     }
 }

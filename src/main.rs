@@ -20,7 +20,13 @@ fn main() {
     let host = config.server.host;
     let port = config.server.port;
     let ups_name = config.server.ups_name;
-    let poll_interval = tokio::time::Duration::from_secs(config.general.poll_interval_secs);
+    let poll_interval = config.general.poll_interval();
+    // Set before the poller starts: its first poll can raise an alarm before
+    // QML has loaded.
+    notifier::NOTIFICATIONS_ENABLED.store(
+        config.notifications.enabled,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(ups_state::UpsState::default());
     backend::STATE_RX

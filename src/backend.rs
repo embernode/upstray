@@ -17,6 +17,8 @@ mod ffi {
         #[qobject]
         #[qml_element]
         #[qproperty(QString, status_text)]
+        #[qproperty(QString, power_state)]
+        #[qproperty(bool, on_battery)]
         #[qproperty(QString, battery_charge)]
         #[qproperty(QString, icon_name)]
         #[qproperty(QString, runtime_text)]
@@ -70,6 +72,8 @@ mod ffi {
 
 pub struct BackendRust {
     status_text: cxx_qt_lib::QString,
+    power_state: cxx_qt_lib::QString,
+    on_battery: bool,
     battery_charge: cxx_qt_lib::QString,
     icon_name: cxx_qt_lib::QString,
     runtime_text: cxx_qt_lib::QString,
@@ -102,6 +106,8 @@ impl Default for BackendRust {
     fn default() -> Self {
         Self {
             status_text: cxx_qt_lib::QString::from("Initializing..."),
+            power_state: cxx_qt_lib::QString::from("disconnected"),
+            on_battery: false,
             battery_charge: cxx_qt_lib::QString::from("?"),
             icon_name: cxx_qt_lib::QString::from("battery-missing"),
             runtime_text: cxx_qt_lib::QString::from(UNAVAILABLE),
@@ -115,7 +121,7 @@ impl Default for BackendRust {
             connection_type: cxx_qt_lib::QString::from(UNAVAILABLE),
             frequency: cxx_qt_lib::QString::from(UNAVAILABLE),
             efficiency: cxx_qt_lib::QString::from(UNAVAILABLE),
-            health: cxx_qt_lib::QString::from("good"),
+            health: cxx_qt_lib::QString::from(""),
             serial_number: cxx_qt_lib::QString::from(UNAVAILABLE),
             battery_charge_pct: -1,
             load_pct: -1.0,
@@ -143,10 +149,6 @@ impl ffi::Backend {
         self.as_mut().set_autostart_enabled(autostart);
         self.as_mut()
             .set_notifications_enabled(config.notifications.enabled);
-
-        use std::sync::atomic::Ordering;
-        crate::notifier::NOTIFICATIONS_ENABLED
-            .store(config.notifications.enabled, Ordering::Relaxed);
     }
 
     pub fn quit(self: std::pin::Pin<&mut Self>) {
@@ -185,6 +187,11 @@ impl ffi::Backend {
 
         self.as_mut()
             .set_status_text(cxx_qt_lib::QString::from(&status_str));
+        self.as_mut()
+            .set_health(cxx_qt_lib::QString::from(state.health()));
+        self.as_mut()
+            .set_power_state(cxx_qt_lib::QString::from(state.power_state().as_str()));
+        self.as_mut().set_on_battery(state.on_battery());
 
         // Filtered before the cast so the string and the numeric property agree
         // about whether a reading exists: `f64::NAN as i32` is 0, which would
@@ -319,37 +326,6 @@ impl ffi::Backend {
                 .map(|v| format!("{:.0}%", v))
                 .unwrap_or_else(|| UNAVAILABLE.to_string()),
         ));
-
-        let health = if !state.connection_ok {
-            "critical"
-        } else if state
-            .status
-            .flags
-            .contains(&crate::ups_state::StatusFlag::OnBattery)
-            || state
-                .status
-                .flags
-                .contains(&crate::ups_state::StatusFlag::LowBattery)
-            || state
-                .status
-                .flags
-                .contains(&crate::ups_state::StatusFlag::Overloaded)
-        {
-            "warning"
-        } else if state
-            .status
-            .flags
-            .contains(&crate::ups_state::StatusFlag::ReplaceBattery)
-            || state
-                .status
-                .flags
-                .contains(&crate::ups_state::StatusFlag::ForcedShutdown)
-        {
-            "critical"
-        } else {
-            "good"
-        };
-        self.as_mut().set_health(cxx_qt_lib::QString::from(health));
 
         let available = if state.connection_ok {
             state.available_ups.join(",")

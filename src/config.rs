@@ -44,6 +44,13 @@ impl Default for GeneralConfig {
     }
 }
 
+impl GeneralConfig {
+    /// At least one second: a zero period panics the poller's timer.
+    pub fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.poll_interval_secs.max(1))
+    }
+}
+
 fn default_poll_interval() -> u64 {
     5
 }
@@ -187,4 +194,17 @@ pub fn set_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_poll_interval_is_raised_to_one_second() {
+        let config: AppConfig = toml::from_str("[general]\npoll_interval_secs = 0").unwrap();
+        assert_eq!(config.general.poll_interval().as_secs(), 1);
+        let config: AppConfig = toml::from_str("[general]\npoll_interval_secs = 7").unwrap();
+        assert_eq!(config.general.poll_interval().as_secs(), 7);
+    }
 }

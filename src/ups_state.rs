@@ -63,6 +63,7 @@ impl std::fmt::Display for UpsStatus {
                 StatusFlag::NoCommunication => "No Comm",
                 StatusFlag::Overloaded => "Overloaded",
                 StatusFlag::Bypass => "Bypass",
+                StatusFlag::Off => "Off",
             });
         }
         write!(f, "{}", parts.join(", "))
@@ -83,6 +84,105 @@ pub enum StatusFlag {
     NoCommunication, // NOCOMM
     Overloaded,      // OVER
     Bypass,          // BYPASS
+    Off,             // OFF
+}
+
+/// The one condition the UI presents, chosen from the full set of status flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerState {
+    Disconnected,
+    ShuttingDown,
+    LowBattery,
+    OnBattery,
+    Off,
+    Bypass,
+    /// Battery below its threshold while mains carries the load.
+    LowOnMains,
+    Online,
+    /// Connected, but the flags do not say where power is coming from.
+    Unknown,
+}
+
+impl PowerState {
+    /// Key main.qml switches on.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PowerState::Disconnected => "disconnected",
+            PowerState::ShuttingDown => "shuttingDown",
+            PowerState::LowBattery => "lowBattery",
+            PowerState::OnBattery => "onBattery",
+            PowerState::Off => "off",
+            PowerState::Bypass => "bypass",
+            PowerState::LowOnMains => "lowOnMains",
+            PowerState::Online => "online",
+            PowerState::Unknown => "unknown",
+        }
+    }
+}
+
+impl UpsState {
+    fn has(&self, flag: StatusFlag) -> bool {
+        self.status.flags.contains(&flag)
+    }
+
+    pub fn on_battery(&self) -> bool {
+        self.connection_ok && self.has(StatusFlag::OnBattery)
+    }
+
+    /// True only when the UPS says so. Not the inverse of `on_battery`: a
+    /// status such as "OFF" or "WAIT" claims neither.
+    pub fn on_mains(&self) -> bool {
+        self.connection_ok && self.has(StatusFlag::Online) && !self.has(StatusFlag::OnBattery)
+    }
+
+    /// Checked most urgent first, since several flags are usually set at once.
+    pub fn power_state(&self) -> PowerState {
+        if !self.connection_ok {
+            PowerState::Disconnected
+        } else if self.has(StatusFlag::ForcedShutdown) {
+            PowerState::ShuttingDown
+        } else if self.has(StatusFlag::OnBattery) {
+            if self.has(StatusFlag::LowBattery) {
+                PowerState::LowBattery
+            } else {
+                PowerState::OnBattery
+            }
+        } else if self.has(StatusFlag::NoCommunication) {
+            PowerState::Unknown
+        } else if self.has(StatusFlag::Off) {
+            PowerState::Off
+        } else if self.has(StatusFlag::Bypass) {
+            PowerState::Bypass
+        } else if self.has(StatusFlag::LowBattery) {
+            if self.on_mains() {
+                PowerState::LowOnMains
+            } else {
+                PowerState::LowBattery
+            }
+        } else if self.has(StatusFlag::Online) {
+            PowerState::Online
+        } else {
+            PowerState::Unknown
+        }
+    }
+
+    /// "good", "warning" or "critical"; empty when there is nothing to judge by.
+    pub fn health(&self) -> &'static str {
+        if !self.connection_ok {
+            return "";
+        }
+        if self.has(StatusFlag::ReplaceBattery) || self.has(StatusFlag::ForcedShutdown) {
+            return "critical";
+        }
+        if self.has(StatusFlag::Overloaded) {
+            return "warning";
+        }
+        match self.power_state() {
+            PowerState::Online => "good",
+            PowerState::Unknown => "",
+            _ => "warning",
+        }
+    }
 }
 
 impl PartialEq for UpsState {
@@ -139,5 +239,63 @@ impl Default for UpsState {
             connection_ok: false,
             available_ups: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use StatusFlag::*;
+
+    fn connected(flags: &[StatusFlag]) -> UpsState {
+        UpsState {
+            name: "myups".to_string(),
+            status: UpsStatus {
+                flags: flags.to_vec(),
+            },
+            connection_ok: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn power_state_and_health_by_status() {
+        let cases: &[(&[StatusFlag], PowerState, &str)] = &[
+            (&[Online], PowerState::Online, "good"),
+            (&[Online, Charging], PowerState::Online, "good"),
+            (&[Online, Charging, LowBattery], PowerState::LowOnMains, "warning"),
+            (&[Online, ReplaceBattery], PowerState::Online, "critical"),
+            (&[Online, Overloaded], PowerState::Online, "warning"),
+            (&[Online, Bypass], PowerState::Bypass, "warning"),
+            (&[Online, Off], PowerState::Off, "warning"),
+            (&[Online, ForcedShutdown], PowerState::ShuttingDown, "critical"),
+            (&[Online, NoCommunication], PowerState::Unknown, ""),
+            (&[Off], PowerState::Off, "warning"),
+            (&[Bypass], PowerState::Bypass, "warning"),
+            (&[Off, LowBattery], PowerState::Off, "warning"),
+            (&[Bypass, LowBattery], PowerState::Bypass, "warning"),
+            (&[], PowerState::Unknown, ""),
+            (&[OnBattery, Discharging], PowerState::OnBattery, "warning"),
+            (&[OnBattery, LowBattery], PowerState::LowBattery, "warning"),
+            (&[LowBattery], PowerState::LowBattery, "warning"),
+            (&[OnBattery, ReplaceBattery], PowerState::OnBattery, "critical"),
+            (
+                &[ForcedShutdown, OnBattery, LowBattery],
+                PowerState::ShuttingDown,
+                "critical",
+            ),
+        ];
+        for (flags, power, health) in cases {
+            let state = connected(flags);
+            assert_eq!(state.power_state(), *power, "{flags:?}");
+            assert_eq!(state.health(), *health, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_has_no_health_verdict() {
+        let state = UpsState::default();
+        assert_eq!(state.power_state(), PowerState::Disconnected);
+        assert_eq!(state.health(), "");
     }
 }

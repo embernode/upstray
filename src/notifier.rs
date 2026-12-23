@@ -147,7 +147,11 @@ pub async fn close_notifications(kinds: Vec<NotificationKind>) {
 
 pub async fn send_notifications(notifications: Vec<Notification>) {
     for n in notifications {
-        let _ = send_notification(n.summary, &n.body, n.urgency, n.icon, n.timeout_ms, n.kind).await;
+        if let Err(e) =
+            send_notification(n.summary, &n.body, n.urgency, n.icon, n.timeout_ms, n.kind).await
+        {
+            tracing::error!("Failed to send notification '{}': {}", n.summary, e);
+        }
     }
 }
 
@@ -204,19 +208,25 @@ pub fn transition_notifications(prev: Option<&UpsState>, new: &UpsState) -> Vec<
     let newly_on_battery = newly(StatusFlag::OnBattery);
     let newly_low_battery = newly(StatusFlag::LowBattery);
     let newly_power_restored = prev_flags.contains(&StatusFlag::OnBattery)
-        && !new_flags.contains(&StatusFlag::OnBattery);
+        && new.on_mains();
     let newly_replace_battery = newly(StatusFlag::ReplaceBattery);
     let newly_fsd = newly(StatusFlag::ForcedShutdown);
 
+    // Missing readings are left out of the text: a zero would read as a
+    // battery that is already flat.
+    let charge = new.battery_charge.filter(|c| c.is_finite());
+    let runtime = new.battery_runtime_secs.map(|secs| secs / 60);
+
     if newly_on_battery {
-        let charge = new.battery_charge.unwrap_or(0.0);
-        let runtime = new.battery_runtime_secs.unwrap_or(0) / 60;
+        let readings = match (charge, runtime) {
+            (Some(c), Some(r)) => format!(" ({c}%, ~{r} min)"),
+            (Some(c), None) => format!(" ({c}%)"),
+            (None, Some(r)) => format!(" (~{r} min)"),
+            (None, None) => String::new(),
+        };
         out.push(Notification {
             summary: "UPS: On Battery",
-            body: format!(
-                "Power outage detected. Running on battery ({}%, ~{} min)",
-                charge, runtime
-            ),
+            body: format!("Power outage detected. Running on battery{readings}"),
             urgency: Urgency::Critical,
             icon: "battery-caution",
             timeout_ms: TIMEOUT_PERSISTENT,
@@ -225,14 +235,11 @@ pub fn transition_notifications(prev: Option<&UpsState>, new: &UpsState) -> Vec<
     }
 
     if newly_low_battery {
-        let charge = new.battery_charge.unwrap_or(0.0);
-        let runtime = new.battery_runtime_secs.unwrap_or(0) / 60;
+        let level = charge.map_or("Battery is low".to_string(), |c| format!("Battery at {c}%"));
+        let remaining = runtime.map_or(String::new(), |r| format!(" (~{r} min remaining)"));
         out.push(Notification {
             summary: "⚠️ UPS: Low Battery",
-            body: format!(
-                "Battery at {}% (~{} min remaining). Save your work!",
-                charge, runtime
-            ),
+            body: format!("{level}{remaining}. Save your work!"),
             urgency: Urgency::Critical,
             icon: "battery-low",
             timeout_ms: TIMEOUT_PERSISTENT,
@@ -252,10 +259,10 @@ pub fn transition_notifications(prev: Option<&UpsState>, new: &UpsState) -> Vec<
     }
 
     if newly_power_restored {
-        let charge = new.battery_charge.unwrap_or(0.0);
+        let level = charge.map_or(String::new(), |c| format!(". Battery at {c}%"));
         out.push(Notification {
             summary: "UPS: Power Restored",
-            body: format!("Mains power restored. Battery at {}%", charge),
+            body: format!("Mains power restored{level}"),
             urgency: Urgency::Normal,
             icon: "battery-charging",
             timeout_ms: TIMEOUT_ROUTINE_MS,
@@ -301,11 +308,17 @@ pub fn transition_dismissals(prev: Option<&UpsState>, new: &UpsState) -> Vec<Not
     // whatever we thought the previous state was.
     out.push(NotificationKind::ConnectionLost);
 
+    // A driver that is still starting ("WAIT") or has lost its UPS reports no
+    // usable flags. Like a dropout, that is not evidence that any alarm cleared.
+    if new.status.flags.is_empty() || new.status.flags.contains(&StatusFlag::NoCommunication) {
+        return out;
+    }
+
     let has = |f: StatusFlag| new.status.flags.contains(&f);
     let newly =
         |f: StatusFlag| has(f) && !prev.is_some_and(|p| p.status.flags.contains(&f));
 
-    if !has(StatusFlag::OnBattery) {
+    if new.on_mains() {
         out.push(NotificationKind::OnBattery);
         // Mains is back, so a low-battery warning raised during the outage no
         // longer applies — charge lags the transfer, so its flag often has not
@@ -559,5 +572,69 @@ mod tests {
         let ns = transition_notifications(Some(&prev), &new);
         assert_eq!(summaries(&ns), vec!["UPS: Power Restored"]);
         assert_eq!(urgencies(&ns), vec![Urgency::Normal]);
+    }
+
+    #[test]
+    fn losing_the_status_is_not_power_restored() {
+        // A driver that is restarting reports no OL and no OB. That says
+        // nothing about mains, so the outage alarms must stand.
+        let prev = connected(vec![
+            StatusFlag::OnBattery,
+            StatusFlag::LowBattery,
+            StatusFlag::ForcedShutdown,
+        ]);
+        for flags in [vec![], vec![StatusFlag::NoCommunication]] {
+            let new = connected(flags);
+            assert!(transition_notifications(Some(&prev), &new).is_empty());
+            assert_eq!(
+                transition_dismissals(Some(&prev), &new),
+                vec![NotificationKind::ConnectionLost]
+            );
+        }
+    }
+
+    #[test]
+    fn ups_switching_off_is_not_power_restored() {
+        let prev = connected(vec![StatusFlag::OnBattery]);
+        let new = connected(vec![StatusFlag::Off]);
+        assert!(transition_notifications(Some(&prev), &new).is_empty());
+        assert!(!transition_dismissals(Some(&prev), &new).contains(&NotificationKind::OnBattery));
+    }
+
+    #[test]
+    fn unknown_readings_are_left_out_of_alarm_text() {
+        let battery = connected(vec![StatusFlag::OnBattery, StatusFlag::LowBattery]);
+        let mains = connected(vec![StatusFlag::Online]);
+        let mut all = transition_notifications(None, &battery);
+        all.extend(transition_notifications(Some(&battery), &mains));
+        let bodies: Vec<&str> = all.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "Power outage detected. Running on battery",
+                "Battery is low. Save your work!",
+                "Mains power restored",
+            ]
+        );
+    }
+
+    #[test]
+    fn known_readings_appear_in_alarm_text() {
+        let mut battery = connected(vec![StatusFlag::OnBattery, StatusFlag::LowBattery]);
+        battery.battery_charge = Some(18.0);
+        battery.battery_runtime_secs = Some(240);
+        let mut mains = connected(vec![StatusFlag::Online]);
+        mains.battery_charge = Some(19.0);
+        let mut all = transition_notifications(None, &battery);
+        all.extend(transition_notifications(Some(&battery), &mains));
+        let bodies: Vec<&str> = all.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "Power outage detected. Running on battery (18%, ~4 min)",
+                "Battery at 18% (~4 min remaining). Save your work!",
+                "Mains power restored. Battery at 19%",
+            ]
+        );
     }
 }

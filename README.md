@@ -71,7 +71,7 @@ UpsTray reads `~/.config/upstray/config.toml`. On first run only the config dire
 
 ```toml
 [general]
-poll_interval_secs = 5
+poll_interval_secs = 5  # minimum 1
 
 [server]
 host = "localhost"

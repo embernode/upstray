@@ -40,20 +40,21 @@ ApplicationWindow {
         id: appTheme
     }
 
-    // Single source of truth for which state we are in. The tray icon, the hero
-    // colour, the glow and the alert pulse all derive from this rather than
-    // each re-parsing status_text.
-    readonly property string upsState: {
-        if (backend.status_text === "Disconnected"
-                || backend.status_text === "Connecting..."
-                || backend.status_text === "Initializing...")
-            return "disconnected"
-        var flags = backend.status_text.split(", ")
-        if (flags.indexOf("Low Battery") !== -1)
-            return "lowBattery"
-        if (flags.indexOf("On Battery") !== -1)
-            return "onBattery"
-        return "online"
+    // Decided in Rust (UpsState::power_state); everything below keys off it.
+    readonly property string upsState: backend.power_state
+
+    // Which of the four state colours and tray icons presents it. States that
+    // are not known to be healthy must never land on "online".
+    readonly property string stateTone: {
+        switch (upsState) {
+        case "online":       return "online"
+        case "onBattery":
+        case "lowOnMains":
+        case "bypass":       return "onBattery"
+        case "lowBattery":
+        case "shuttingDown": return "lowBattery"
+        default:             return "disconnected"
+        }
     }
 
     function runtimeLabel(minutes) {
@@ -84,7 +85,7 @@ ApplicationWindow {
         visible: true
         icon.source: {
             var base = "qrc:/qt/qml/com/upstray/app/resources/icons/upstray-"
-            switch (mainWindow.upsState) {
+            switch (mainWindow.stateTone) {
             case "disconnected": return base + "disconnected.svg"
             case "lowBattery":   return base + "lowbattery.svg"
             case "onBattery":    return base + "onbattery.svg"
@@ -152,7 +153,7 @@ ApplicationWindow {
             anchors.right: parent.right
             anchors.top: parent.top
             height: 300
-            glowColor: appTheme[mainWindow.upsState]
+            glowColor: appTheme[mainWindow.stateTone]
             intensity: appTheme.dark ? 0.10 : 0.07
         }
 
@@ -174,7 +175,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 theme: appTheme
                 chargePct: backend.battery_charge_pct
-                stateColor: appTheme[mainWindow.upsState]
+                stateColor: appTheme[mainWindow.stateTone]
                 alert: mainWindow.upsState !== "online"
                 runtimeText: mainWindow.runtimeLabel(backend.runtime_minutes)
                 statusText: {
@@ -182,7 +183,12 @@ ApplicationWindow {
                     case "disconnected": return backend.status_text.toUpperCase()
                     case "lowBattery":   return qsTr("LOW BATTERY")
                     case "onBattery":    return qsTr("ON BATTERY")
-                    default:             return qsTr("ONLINE")
+                    case "shuttingDown": return qsTr("SHUTTING DOWN")
+                    case "lowOnMains":   return qsTr("BATTERY LOW")
+                    case "bypass":       return qsTr("BYPASS")
+                    case "off":          return qsTr("OUTPUT OFF")
+                    case "online":       return qsTr("ONLINE")
+                    default:             return qsTr("UNKNOWN")
                     }
                 }
                 detailText: {
@@ -190,7 +196,12 @@ ApplicationWindow {
                     case "disconnected": return qsTr("No connection to NUT server. Retrying…")
                     case "lowBattery":   return qsTr("Battery critical. Save work — shutdown imminent.")
                     case "onBattery":    return qsTr("Utility power lost. Discharging battery.")
-                    default:             return qsTr("Running on utility power.")
+                    case "shuttingDown": return qsTr("Forced shutdown in progress. Save work now.")
+                    case "lowOnMains":   return qsTr("On utility power, but the battery is low.")
+                    case "bypass":       return qsTr("Load is bypassing the UPS. No battery protection.")
+                    case "off":          return qsTr("The UPS reports its output is off.")
+                    case "online":       return qsTr("Running on utility power.")
+                    default:             return qsTr("The UPS is not reporting its power source.")
                     }
                 }
             }
@@ -208,9 +219,9 @@ ApplicationWindow {
 
                 MonitorTab {
                     theme: appTheme
-                    stateColor: appTheme[mainWindow.upsState]
+                    stateColor: appTheme[mainWindow.stateTone]
                     connected: mainWindow.upsState !== "disconnected"
-                    mainsPresent: mainWindow.upsState === "online"
+                    mainsPresent: !backend.on_battery
                     inputVoltage: backend.input_voltage
                     outputVoltage: backend.output_voltage
                     loadPercentage: backend.load_percentage
